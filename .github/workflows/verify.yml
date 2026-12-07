@@ -1,0 +1,64 @@
+name: verify
+on:
+  push:
+    branches: ['ci/**']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Free disk space
+        run: |
+          df -h; free -h; nproc
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift /usr/local/share/boost /usr/local/share/powershell
+          sudo docker image prune -af > /dev/null
+          sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+          sudo mkdir -p /bzl/bazel_mp_on && sudo chown -R "$USER" /bzl
+          df -h /; free -h
+      - uses: actions/checkout@v4
+      - name: Restore Bazel disk cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /bzl/bazel_mp_on
+          key: bazel-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bazel-
+      - name: Build toolchain image
+        timeout-minutes: 120
+        run: |
+          grep -q '^# prebuild dependencies before copying sources' Dockerfile.ubuntu
+          sed -i '/^# prebuild dependencies before copying sources/,$d' Dockerfile.ubuntu
+          make ovms_builder_image BASE_OS=ubuntu24 JOBS=4 RUN_TESTS=0 > image.log 2>&1 || { tail -100 image.log; exit 1; }
+          git checkout Dockerfile.ubuntu
+          docker builder prune -af > /dev/null || true
+          docker images; df -h /
+      - name: Build ovms_test
+        id: build
+        run: |
+          # Stop early enough to save the cache: 320 minutes after the runner booted.
+          left=$(( 320 - $(awk '{print int($1/60)}' /proc/uptime) )); echo "Build budget: ${left} min"
+          docker run --name b -d -v "$PWD:/ovms" -v /bzl:/root/.cache -w /ovms openvino/model_server-build:latest sleep infinity
+          docker exec b git config --global --add safe.directory '*'
+          (while sleep 600; do df -h / | tail -1; free -m | sed -n 2,3p; done) & mon=$!
+          rc=0
+          docker exec b timeout -s INT "${left}m" bazel build --jobs=4 --config=mp_on --//:distro=ubuntu --config=short_logs --keep_going --curses=no --show_progress_rate_limit=60 //src:ovms_test || rc=$?
+          kill $mon; df -h /; sudo du -sh /bzl/* || true
+          exit $rc
+      - name: Run OpenAI handler tests
+        run: |
+          docker exec b python3 -m pip install -q huggingface_hub
+          docker exec b python3 -c "from huggingface_hub import snapshot_download as d; d('mzeglars/dummy-cyclic-gpt2-ov', local_dir='/ovms/src/test/llm_testing/mzeglars/dummy-cyclic-gpt2-ov')"
+          docker exec b bazel test --jobs=4 --config=mp_on --//:distro=ubuntu --config=short_logs --curses=no --test_summary=detailed --test_output=streamed --test_filter='*HttpOpenAIHandler*' //src:ovms_test > test.log 2>&1 || rc=$?
+          grep -aE '^\[  (PASSED|FAILED)|^\[==========\]|tests? ran' test.log || true
+          tail -60 test.log
+          exit ${rc:-0}
+      - name: Prepare cache
+        if: always()
+        run: sudo chown -R "$USER" /bzl/bazel_mp_on; du -sh /bzl/bazel_mp_on
+      - name: Save Bazel disk cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /bzl/bazel_mp_on
+          key: bazel-${{ github.run_id }}-${{ github.run_attempt }}
