@@ -38,18 +38,18 @@ jobs:
         run: |
           # Stop early enough to save the cache: 320 minutes after the runner booted.
           left=$(( 320 - $(awk '{print int($1/60)}' /proc/uptime) )); echo "Build budget: ${left} min"
-          docker run --name b -d -v "$PWD:/ovms" -v /bzl:/root/.cache -w /ovms openvino/model_server-build:latest sleep infinity
-          docker exec b git config --global --add safe.directory '*'
+          docker run --name ovmsbuild -d -v "$PWD:/ovms" -v /bzl:/root/.cache -w /ovms openvino/model_server-build:latest sleep infinity
+          docker exec ovmsbuild git config --global --add safe.directory '*'
           (while sleep 600; do df -h / | tail -1; free -m | sed -n 2,3p; done) & mon=$!
           rc=0
-          docker exec b timeout -s INT "${left}m" bazel build --jobs=4 --config=mp_on --//:distro=ubuntu --config=short_logs --keep_going --curses=no --show_progress_rate_limit=60 //src:ovms_test || rc=$?
+          docker exec ovmsbuild timeout -s INT "${left}m" bazel build --jobs=4 --config=mp_on --//:distro=ubuntu --config=short_logs --keep_going --curses=no --show_progress_rate_limit=60 //src:ovms_test || rc=$?
           kill $mon; df -h /; sudo du -sh /bzl/* || true
           exit $rc
       - name: Run OpenAI handler tests
         run: |
-          docker exec b python3 -m pip install -q huggingface_hub
-          docker exec b python3 -c "from huggingface_hub import snapshot_download as d; d('mzeglars/dummy-cyclic-gpt2-ov', local_dir='/ovms/src/test/llm_testing/mzeglars/dummy-cyclic-gpt2-ov')"
-          docker exec b bazel test --jobs=4 --config=mp_on --//:distro=ubuntu --config=short_logs --curses=no --test_summary=detailed --test_output=streamed --test_filter='*HttpOpenAIHandler*' //src:ovms_test > test.log 2>&1 || rc=$?
+          docker exec ovmsbuild python3 -m pip install -q huggingface_hub
+          docker exec ovmsbuild python3 -c "from huggingface_hub import snapshot_download as d; d('mzeglars/dummy-cyclic-gpt2-ov', local_dir='/ovms/src/test/llm_testing/mzeglars/dummy-cyclic-gpt2-ov')"
+          docker exec ovmsbuild bazel test --jobs=4 --config=mp_on --//:distro=ubuntu --config=short_logs --curses=no --test_summary=detailed --test_output=streamed --test_filter='*HttpOpenAIHandler*' //src:ovms_test > test.log 2>&1 || rc=$?
           grep -aE '^\[  (PASSED|FAILED)|^\[==========\]|tests? ran' test.log || true
           tail -60 test.log
           exit ${rc:-0}
